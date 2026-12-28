@@ -155,6 +155,8 @@ svg.ic-xs { width: 13px; height: 13px; }
 .boot-screen {
   position: fixed;
   inset: 0;
+  width: 100%;
+  height: 100dvh;
   z-index: 400;
   background:
     radial-gradient(circle at 18% 18%, rgba(227, 6, 19, 0.18), transparent 44%),
@@ -164,7 +166,8 @@ svg.ic-xs { width: 13px; height: 13px; }
   -webkit-backdrop-filter: blur(18px) saturate(180%);
   display: grid;
   place-items: center;
-  padding: 20px;
+  padding: 16px;
+  overflow: hidden;
   opacity: 1;
   transition: opacity 240ms var(--ease-out);
 }
@@ -182,28 +185,31 @@ body.light .boot-screen {
 }
 
 .boot-card {
-  width: min(440px, 100%);
+  width: min(400px, 100%);
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
   background: linear-gradient(165deg, var(--glass-solid), var(--glass-bot));
   backdrop-filter: blur(26px) saturate(190%);
   -webkit-backdrop-filter: blur(26px) saturate(190%);
   border: 1px solid var(--line-strong);
   border-radius: var(--r-xl);
   box-shadow: var(--shadow-modal), var(--specular);
-  padding: 24px 22px;
+  padding: 22px 20px;
   display: flex;
   flex-direction: column;
-  gap: 15px;
+  gap: 14px;
   transform: scale(1);
   transition: transform 220ms var(--ease-out);
 }
 
 .boot-screen.out .boot-card { transform: scale(0.97); }
 
-.boot-head { display: flex; align-items: center; gap: 12px; }
+.boot-head { display: flex; align-items: center; gap: 10px; min-width: 0; }
 
-.tc-logo { position: relative; display: inline-block; line-height: 0; flex: none; }
-.boot-logo { height: 32px; width: auto; }
-.tc-logo img { display: block; height: 100%; width: auto; transition: opacity 180ms var(--ease-out); }
+.tc-logo { position: relative; display: inline-block; line-height: 0; flex: none; overflow: hidden; }
+.boot-logo { width: 96px; height: 30px; }
+.tc-logo img { display: block; width: 100%; height: 100%; object-fit: contain; transition: opacity 180ms var(--ease-out); }
 .tc-logo .tc-logo-anim { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; pointer-events: none; }
 .boot-screen:not(.out):not(.boot-has-err) .tc-logo .tc-logo-static { opacity: 0; }
 .boot-screen:not(.out):not(.boot-has-err) .tc-logo .tc-logo-anim { opacity: 1; }
@@ -1233,6 +1239,15 @@ body.light .toast-success { color: var(--cash-deep); }
   }
 
   .mop-badge { padding: 2px 8px; font-size: 0.68rem; letter-spacing: 0.03em; }
+
+  /* Compact Boot Card on Mobile (Zero Overflow / Zero Jump) */
+  .boot-card { padding: 18px 16px; border-radius: 20px; gap: 12px; }
+  .boot-logo { width: 80px; height: 25px; }
+  .boot-title { font-size: 13.5px; }
+  .boot-sub { font-size: 11px; }
+  .boot-pct { font-size: 12px; }
+  .boot-steps { gap: 6px; }
+  .boot-step { padding: 6px 6px; font-size: 10px; gap: 4px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

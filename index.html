@@ -7,7 +7,16 @@
   <link rel="icon" type="image/svg+xml" href="assets/telecoop-mark.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css">
+  <style>
+    /* Critical first-paint lock: prevents SVG 1899x593 FOUC / big-to-small snap on mobile */
+    html,body{margin:0;background:#090C12;overflow-x:hidden}
+    #bootScreen{position:fixed;inset:0;width:100%;height:100dvh;z-index:400;display:grid;place-items:center;padding:16px;overflow:hidden;box-sizing:border-box;background:#090C12}
+    #bootScreen .boot-card{width:min(400px,100%);max-width:100%;min-width:0;box-sizing:border-box;overflow:hidden}
+    #bootScreen .boot-logo{position:relative;display:inline-block;width:96px;height:30px;flex:none;overflow:hidden}
+    #bootScreen .boot-logo img{width:100%;height:100%;object-fit:contain;display:block}
+    @media(max-width:480px){#bootScreen .boot-logo{width:80px;height:25px}}
+  </style>
+  <link rel="stylesheet" href="styles.css?v=2">
 </head>
 <body>
 
@@ -16,8 +25,8 @@
     <div class="boot-card">
       <div class="boot-head">
         <span class="tc-logo boot-logo">
-          <img src="assets/telecoop-wordmark.svg" alt="Telecoop San Leonardo" class="tc-logo-static">
-          <img src="assets/telecoop-wordmark-loading.svg" alt="" aria-hidden="true" class="tc-logo-anim">
+          <img src="assets/telecoop-wordmark.svg" alt="Telecoop San Leonardo" width="96" height="30" class="tc-logo-static">
+          <img src="assets/telecoop-wordmark-loading.svg" alt="" aria-hidden="true" width="96" height="30" class="tc-logo-anim">
         </span>
         <div class="boot-title-wrap">
           <div class="boot-title">Collection Route</div>
@@ -47,8 +56,8 @@
   <header class="app-header glass">
     <div class="header-left">
       <div class="tc-mark header-mark" aria-hidden="true">
-        <img src="assets/telecoop-mark.svg" alt="" class="tc-mark-static">
-        <img src="assets/telecoop-mark-animated.svg" alt="" class="tc-mark-anim">
+        <img src="assets/telecoop-mark.svg" alt="" width="24" height="24" class="tc-mark-static">
+        <img src="assets/telecoop-mark-animated.svg" alt="" width="24" height="24" class="tc-mark-anim">
       </div>
       <div class="title-stack">
         <h1 class="app-title">Collection Route</h1>
@@ -202,7 +211,7 @@
     <div class="loading-modal glass">
       <div class="loading-modal-top">
         <span class="tc-mark loading-mini-mark" aria-hidden="true">
-          <img src="assets/telecoop-mark-animated.svg" alt="">
+          <img src="assets/telecoop-mark-animated.svg" alt="" width="22" height="22">
         </span>
         <div class="loading-head-txt">
           <h4 class="loading-modal-title" id="loadingTitle">Syncing with Supabase</h4>
@@ -216,6 +225,6 @@
     </div>
   </div>
 
-  <script src="app.js"></script>
+  <script src="app.js?v=2"></script>
 </body>
 </html>
