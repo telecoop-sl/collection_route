@@ -1,12 +1,21 @@
 /* ============================================================
-   Collection Route — App Logic (app.js)
+   TELECOOP Collection Route — App Logic (app.js)
+   - 100% Supabase Reads (telecoop-read) with Sheets Auto-Fallback
+   - Live Heartbeat Sync (20s + Tab Focus + Online Listener)
+   - IndexedDB Instant Cache (< 0.3s Repeat Loads)
+   - 0ms Local Member Autocomplete
+   - Default Theme: Dark Liquid Glass
    ============================================================ */
 
 // ===== CONFIGURATION =====
-// Google Apps Script Web App URL
-const WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbzaYtYhONgomInEczfjfl_xxbvfdI15RWi7YGpRmIhbU0xzSxj90DkxB5DNK-suvF5L/exec';
+const CONFIG = {
+  SUPABASE_READ_URL: 'https://jqsoesguovgznfifykiu.supabase.co/functions/v1/telecoop-read',
+  GAS_WRITE_URL:     'https://script.google.com/macros/s/AKfycbzaYtYhONgomInEczfjfl_xxbvfdI15RWi7YGpRmIhbU0xzSxj90DkxB5DNK-suvF5L/exec',
+  HEARTBEAT_MS:      20000, // 20-second live heartbeat
+  READ_TIMEOUT_MS:   10000,
+  WRITE_TIMEOUT_MS:  25000
+};
 
-// ===== CONSTANTS =====
 const MONTHS = [
   'January', 'February', 'March', 'April', 'May', 'June',
   'July', 'August', 'September', 'October', 'November', 'December'
@@ -18,98 +27,208 @@ const state = {
   month: '',
   year: '',
   routes: [],
+  members: [],         // Cached Supabase members for 0ms local search
+  lastHash: '',
+  lastSource: '',      // 'supabase' | 'sheets-fallback'
   selectedIndex: null,
-  editingIndex: null, // Highlight row ONLY during editing
-  darkMode: false
+  editingIndex: null,
+  isLight: false,      // Default = Dark Theme
+  isSyncing: false,
+  pendingRefresh: false,
+  heartbeatTimer: null
 };
 
-// ===== DOM HELPERS =====
 const $ = (sel) => document.querySelector(sel);
-const $$ = (sel) => document.querySelectorAll(sel);
 
 
 /* ============================================================
-   API LAYER (WITH DUAL GET/POST FALLBACK FOR CORS SAFETY)
+   INDEXEDDB INSTANT CACHE (Matches Main TELECOOP Website)
    ============================================================ */
 
-const api = {
-  async get(action, params) {
-    const url = new URL(WEB_APP_URL);
-    url.searchParams.set('action', action);
-    if (params) {
-      Object.keys(params).forEach(key => {
-        if (params[key] !== undefined && params[key] !== null) {
-          url.searchParams.set(key, params[key]);
+const CACHE = {
+  dbName: 'telecoop_route_cache_v1',
+  storeName: 'snapshots',
+
+  open() {
+    return new Promise((resolve, reject) => {
+      if (!('indexedDB' in window)) return reject(new Error('No IndexedDB'));
+      const req = indexedDB.open(this.dbName, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(this.storeName)) {
+          db.createObjectStore(this.storeName);
         }
-      });
-    }
-    const res = await fetch(url.toString(), { redirect: 'follow' });
-    if (!res.ok) throw new Error('HTTP ' + res.status + ': Failed to fetch');
-    return res.json();
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
   },
 
-  async post(action, data) {
-    // Attempt standard POST first
+  async get(key) {
     try {
-      const res = await fetch(WEB_APP_URL, {
-        method: 'POST',
-        redirect: 'follow',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ action, ...data })
+      const db = await this.open();
+      return await new Promise((resolve) => {
+        const tx = db.transaction(this.storeName, 'readonly');
+        const req = tx.objectStore(this.storeName).get(key);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => resolve(null);
       });
-      if (res.ok) {
-        return await res.json();
-      }
-    } catch (e) {
-      console.warn('POST attempt failed, falling back to GET mutation:', e);
+    } catch (_) {
+      return null;
     }
+  },
 
-    // Fallback to GET mutation with JSON payload
-    const url = new URL(WEB_APP_URL);
+  async set(key, value) {
+    try {
+      const db = await this.open();
+      await new Promise((resolve) => {
+        const tx = db.transaction(this.storeName, 'readwrite');
+        tx.objectStore(this.storeName).put(value, key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      });
+    } catch (_) { /* ignore quota / private mode */ }
+  }
+};
+
+function routeCacheKey(due, month, year) {
+  return `route_${due}_${month}_${year}`;
+}
+
+
+/* ============================================================
+   API LAYER (SUPABASE READS + SHEETS WRITES & AUTO-FALLBACK)
+   ============================================================ */
+
+async function fetchJsonWithTimeout(url, options, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...options, signal: controller.signal, redirect: 'follow' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const api = {
+  async fetchSupabaseRoute(dueDate, month, year, knownHash = '') {
+    const url = new URL(CONFIG.SUPABASE_READ_URL);
+    url.searchParams.set('action', 'collectionRoute');
+    url.searchParams.set('dueDate', dueDate);
+    url.searchParams.set('month', month);
+    url.searchParams.set('year', year);
+    if (knownHash) url.searchParams.set('knownHash', knownHash);
+    const json = await fetchJsonWithTimeout(url.toString(), { method: 'GET' }, CONFIG.READ_TIMEOUT_MS);
+    if (!json || json.ok === false) throw new Error(json?.error || 'Supabase read error');
+    return json;
+  },
+
+  async fetchSupabaseMembers() {
+    const url = new URL(CONFIG.SUPABASE_READ_URL);
+    url.searchParams.set('action', 'customers');
+    const json = await fetchJsonWithTimeout(url.toString(), { method: 'GET' }, CONFIG.READ_TIMEOUT_MS);
+    if (!json || json.ok === false) throw new Error(json?.error || 'Supabase members error');
+    // Convert row arrays (DB_HEADERS) into compact member lookup objects
+    // DB_HEADERS: 5=Account Number, 6=First, 7=Middle, 8=Last, 9=Suffix, 14=Membership Level, 15=Due Date
+    const rows = Array.isArray(json.rows) ? json.rows : [];
+    return rows.map((r) => {
+      const acct = String(r[5] || '').trim();
+      const fullName = [r[6], r[7], r[8], r[9]].map((x) => String(x || '').trim()).filter(Boolean).join(' ');
+      return {
+        accountNo: acct,
+        fullName,
+        membershipLevel: String(r[14] || '').trim(),
+        dueDate: String(r[15] || '').trim()
+      };
+    }).filter((m) => m.accountNo);
+  },
+
+  async fetchGasSyncFallback(dueDate, month, year) {
+    const url = new URL(CONFIG.GAS_WRITE_URL);
+    url.searchParams.set('action', 'syncAll');
+    url.searchParams.set('dueDate', dueDate);
+    url.searchParams.set('month', month);
+    url.searchParams.set('year', year);
+    const json = await fetchJsonWithTimeout(url.toString(), { method: 'GET' }, CONFIG.WRITE_TIMEOUT_MS);
+    if (json?.error) throw new Error(json.error);
+    return {
+      ok: true,
+      unchanged: false,
+      routes: json.routes || [],
+      totals: json.totals || { gcash: 0, cash: 0 },
+      hash: '',
+      updated: new Date().toISOString()
+    };
+  },
+
+  async mutateGas(action, data) {
+    try {
+      const json = await fetchJsonWithTimeout(
+        CONFIG.GAS_WRITE_URL,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({ action, ...data })
+        },
+        CONFIG.WRITE_TIMEOUT_MS
+      );
+      if (json && !json.error) return json;
+    } catch (_) { /* fallback to GET mutation */ }
+
+    const url = new URL(CONFIG.GAS_WRITE_URL);
     url.searchParams.set('action', action);
     url.searchParams.set('data', JSON.stringify(data));
-    const res = await fetch(url.toString(), { redirect: 'follow' });
-    if (!res.ok) throw new Error('HTTP ' + res.status + ': Failed to execute action');
-    return res.json();
-  },
-
-  searchMembers(query) {
-    return this.get('searchMembers', { query });
-  },
-
-  syncAll(dueDate, month, year) {
-    return this.get('syncAll', { dueDate, month, year });
-  },
-
-  addRoute(data) {
-    return this.post('addRoute', data);
-  },
-
-  updateRoute(data) {
-    return this.post('updateRoute', data);
-  },
-
-  deleteRoute(data) {
-    return this.post('deleteRoute', data);
-  },
-
-  clearRoutes(data) {
-    return this.post('clearRoutes', data);
-  },
-
-  reorderRoutes(data) {
-    return this.post('reorderRoutes', data);
+    return fetchJsonWithTimeout(url.toString(), { method: 'GET' }, CONFIG.WRITE_TIMEOUT_MS);
   }
 };
 
 
 /* ============================================================
-   LOADING PROGRESS MODAL / TOAST NOTIFICATIONS
+   BOOT LOADING SCREEN (TELECOOP LIQUID GLASS)
+   ============================================================ */
+
+const BOOT = {
+  setStep(stepName, status) {
+    const el = document.querySelector(`.boot-step[data-step="${stepName}"]`);
+    if (!el) return;
+    el.classList.remove('active', 'done', 'error');
+    if (status) el.classList.add(status);
+  },
+
+  setProgress(pct, sub) {
+    const bar = $('#bootBar');
+    const lbl = $('#bootPct');
+    const subEl = $('#bootSub');
+    if (bar) bar.style.width = Math.min(100, Math.max(0, pct)) + '%';
+    if (lbl) lbl.textContent = Math.round(pct) + '%';
+    if (sub && subEl) subEl.textContent = sub;
+  },
+
+  hide() {
+    const el = $('#bootScreen');
+    if (el) el.classList.add('out');
+  },
+
+  showError(msg) {
+    const el = $('#bootScreen');
+    if (el) el.classList.add('boot-has-err');
+    const err = $('#bootErr');
+    const errMsg = $('#bootErrMsg');
+    if (errMsg) errMsg.textContent = msg;
+    if (err) err.hidden = false;
+  }
+};
+
+
+/* ============================================================
+   ACTION PROGRESS MODAL & TOASTS
    ============================================================ */
 
 let progressInterval = null;
 
-function showLoading(msg, initialPercent = 20, title = 'Connecting...') {
+function showLoading(msg, initialPercent = 24, title = 'Syncing') {
   const overlay = $('#loadingOverlay');
   if (title) $('#loadingTitle').textContent = title;
   if (msg) $('#loadingText').textContent = msg;
@@ -118,14 +237,13 @@ function showLoading(msg, initialPercent = 20, title = 'Connecting...') {
   updateProgress(initialPercent);
   overlay.classList.add('visible');
 
-  // Increment progress smoothly while waiting
   let current = initialPercent;
   progressInterval = setInterval(() => {
     if (current < 88) {
       current += Math.random() * 6 + 2;
       updateProgress(current);
     }
-  }, 220);
+  }, 200);
 }
 
 function updateProgress(percent, msg) {
@@ -144,7 +262,7 @@ function hideLoading() {
   setTimeout(() => {
     $('#loadingOverlay').classList.remove('visible');
     setTimeout(() => updateProgress(0), 200);
-  }, 260);
+  }, 180);
 }
 
 function showToast(message, type) {
@@ -160,17 +278,22 @@ function showToast(message, type) {
   toast.textContent = message;
   container.appendChild(toast);
 
+  requestAnimationFrame(() => toast.classList.add('show'));
+
   setTimeout(() => {
-    toast.style.opacity = '0';
-    toast.style.transition = 'opacity 0.3s';
-    setTimeout(() => toast.remove(), 300);
-  }, 2800);
+    toast.classList.remove('show');
+    setTimeout(() => toast.remove(), 220);
+  }, 2600);
 }
 
 
 /* ============================================================
-   CUSTOM MODAL SYSTEM (NO BROWSER POPUPS)
+   CUSTOM MODAL SYSTEM
    ============================================================ */
+
+function isModalOpen() {
+  return $('#modalOverlay').classList.contains('visible');
+}
 
 function openModal(title, bodyHTML, footerHTML, onClose) {
   $('#modalTitle').textContent = title;
@@ -178,8 +301,6 @@ function openModal(title, bodyHTML, footerHTML, onClose) {
   $('#modalFooter').innerHTML = footerHTML;
   $('#modalOverlay').classList.add('visible');
   document.body.style.overflow = 'hidden';
-
-  // Store optional onClose callback
   window._modalOnClose = onClose || null;
 }
 
@@ -196,38 +317,34 @@ function closeModal() {
   setTimeout(() => {
     $('#modalBody').innerHTML = '';
     $('#modalFooter').innerHTML = '';
-  }, 220);
+    if (state.pendingRefresh) {
+      state.pendingRefresh = false;
+      syncRoute({ quiet: true });
+    }
+  }, 200);
 }
 
 
 /* ============================================================
-   DARK MODE
+   THEME (DARK LIQUID GLASS DEFAULT)
    ============================================================ */
 
-function toggleDarkMode() {
-  state.darkMode = !state.darkMode;
-  document.body.classList.toggle('dark', state.darkMode);
-  localStorage.setItem('collectionRoute_darkMode', state.darkMode ? 'true' : 'false');
+function applyTheme(isLight) {
+  state.isLight = isLight;
+  document.body.classList.toggle('light', isLight);
+  localStorage.setItem('collectionRoute_theme', isLight ? 'light' : 'dark');
 
-  const moonIcon = $('.icon-moon');
-  const sunIcon = $('.icon-sun');
-  if (state.darkMode) {
-    moonIcon.style.display = 'none';
-    sunIcon.style.display = 'block';
-  } else {
-    moonIcon.style.display = 'block';
-    sunIcon.style.display = 'none';
-  }
+  const sun = $('.icon-sun');
+  const moon = $('.icon-moon');
+  const btn = $('#themeToggle');
+  if (sun) sun.hidden = isLight;
+  if (moon) moon.hidden = !isLight;
+  if (btn) btn.title = isLight ? 'Switch to Dark Mode' : 'Switch to Light Mode';
 }
 
-function initDarkMode() {
-  const saved = localStorage.getItem('collectionRoute_darkMode');
-  if (saved === 'true') {
-    state.darkMode = true;
-    document.body.classList.add('dark');
-    $('.icon-moon').style.display = 'none';
-    $('.icon-sun').style.display = 'block';
-  }
+function initTheme() {
+  const saved = localStorage.getItem('collectionRoute_theme');
+  applyTheme(saved === 'light'); // Dark is always default
 }
 
 
@@ -235,54 +352,38 @@ function initDarkMode() {
    FORMATTING HELPERS
    ============================================================ */
 
-// Robust MOP Classifier (GCASH vs CASH vs Other)
 function getMopType(mop) {
   if (!mop) return '';
-  const s = mop.toString().trim().toUpperCase();
-  if (s.indexOf('GCASH') !== -1 || s.indexOf('G-CASH') !== -1) {
-    return 'GCASH';
-  }
-  if (s.indexOf('CASH') !== -1) {
-    return 'CASH';
-  }
+  const s = String(mop).trim().toUpperCase();
+  if (s.includes('GCASH') || s.includes('G-CASH')) return 'GCASH';
+  if (s.includes('CASH')) return 'CASH';
   return s;
 }
 
 function formatMOP(mop) {
-  if (!mop) return '—';
+  if (!mop) return '<span class="mop-empty">—</span>';
   const type = getMopType(mop);
-  if (type === 'GCASH') {
-    return '<span class="mop-badge mop-gcash">GCASH</span>';
-  }
-  if (type === 'CASH') {
-    return '<span class="mop-badge mop-cash">CASH</span>';
-  }
-  return '<span class="mop-badge">' + escapeHtml(mop) + '</span>';
+  if (type === 'GCASH') return '<span class="mop-badge mop-gcash">GCASH</span>';
+  if (type === 'CASH') return '<span class="mop-badge mop-cash">CASH</span>';
+  return '<span class="mop-badge mop-other">' + escapeHtml(mop) + '</span>';
 }
 
-// Compact Date Formatter: mm/dd/yy (e.g. 10/16/26) to save space on mobile
 function formatDisplayDate(val) {
   if (!val) return '—';
-  const s = val.toString().trim();
+  const s = String(val).trim();
   if (!s) return '—';
 
-  // Format 10/16/2026 -> 10/16/26
   const parts = s.split('/');
   if (parts.length === 3) {
-    const m = parts[0];
-    const d = parts[1];
-    let y = parts[2];
-    if (y.length === 4) y = y.substring(2);
-    return `${m}/${d}/${y}`;
+    const y = parts[2].length === 4 ? parts[2].substring(2) : parts[2];
+    return `${parts[0].padStart(2, '0')}/${parts[1].padStart(2, '0')}/${y}`;
   }
 
-  // Format YYYY-MM-DD
   const iso = s.split('-');
   if (iso.length === 3 && iso[0].length === 4) {
     return `${iso[1]}/${iso[2]}/${iso[0].substring(2)}`;
   }
 
-  // Parse Date object
   const dt = new Date(s);
   if (!isNaN(dt.getTime())) {
     const mm = String(dt.getMonth() + 1).padStart(2, '0');
@@ -290,109 +391,140 @@ function formatDisplayDate(val) {
     const yy = String(dt.getFullYear()).slice(-2);
     return `${mm}/${dd}/${yy}`;
   }
-
   return s;
+}
+
+function formatTimestamp(dateObj) {
+  const d = dateObj instanceof Date && !isNaN(dateObj) ? dateObj : new Date();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const yy = String(d.getFullYear()).slice(-2);
+  let h = d.getHours();
+  const ap = h >= 12 ? 'PM' : 'AM';
+  h = h % 12 || 12;
+  const m = String(d.getMinutes()).padStart(2, '0');
+  return `${mm}/${dd}/${yy} ${h}:${m} ${ap}`;
 }
 
 function escapeHtml(str) {
   if (!str) return '';
-  return str.toString()
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;');
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
 }
 
 
 /* ============================================================
-   TABLE RENDERING (NO ROW HIGHLIGHT EXCEPT ON EDITING)
+   LIVE STATUS & HEARTBEAT INDICATOR
+   ============================================================ */
+
+function setLiveStatus(mode, text) {
+  const wrap = $('#liveStatus');
+  const lbl = $('#lastUpdated');
+  if (!wrap || !lbl) return;
+  wrap.classList.remove('busy', 'offline');
+  if (mode === 'busy') wrap.classList.add('busy');
+  if (mode === 'offline') wrap.classList.add('offline');
+  document.body.classList.toggle('is-syncing', mode === 'busy');
+  if (text) lbl.textContent = text;
+  const srcLabel = state.lastSource === 'supabase'
+    ? 'Source: Supabase (Live Heartbeat 20s)'
+    : state.lastSource === 'sheets-fallback'
+    ? 'Source: Google Sheets (Supabase fallback)'
+    : 'Live sync';
+  wrap.title = srcLabel;
+}
+
+
+/* ============================================================
+   TABLE & TOTALS RENDERING
    ============================================================ */
 
 function renderTable() {
   const tbody = $('#routeTableBody');
   const empty = $('#emptyState');
+  const scroll = $('#tableScroll');
 
   if (state.routes.length === 0) {
     tbody.innerHTML = '';
     empty.classList.add('visible');
-    $('.table-scroll').style.display = 'none';
+    scroll.style.display = 'none';
     return;
   }
 
   empty.classList.remove('visible');
-  $('.table-scroll').style.display = '';
+  scroll.style.display = '';
 
   tbody.innerHTML = state.routes.map((route, index) => {
     const classes = [];
     if (state.selectedIndex === index) classes.push('selected');
-    const isEditing = (state.editingIndex === index);
-    if (isEditing) classes.push('editing'); // Highlight ONLY on editing
+    const isEditing = state.editingIndex === index;
+    if (isEditing) classes.push('editing');
 
     const seqDisplay = route.sequence + (isEditing ? '<span class="editing-tag">EDIT</span>' : '');
+    const nameHtml = route.fullName
+      ? escapeHtml(route.fullName)
+      : '<span style="color:var(--dim);">(Not Found)</span>';
+    const shortDate = formatDisplayDate(route.receivedDate);
+    const lastMopText = route.lastMonthMop ? escapeHtml(String(route.lastMonthMop).trim().toUpperCase()) : '—';
 
-    return '<tr data-index="' + index + '"' +
-      (classes.length ? ' class="' + classes.join(' ') + '"' : '') + '>' +
-      '<td class="col-seq">' + seqDisplay + '</td>' +
-      '<td class="col-account">' + escapeHtml(route.accountNo) + '</td>' +
-      '<td class="col-name">' + (route.fullName ? escapeHtml(route.fullName) : '<span style="color:var(--text-muted);">(Not Found)</span>') + '</td>' +
-      '<td class="col-date">' + formatDisplayDate(route.receivedDate) + '</td>' +
-      '<td class="col-mop">' + formatMOP(route.mop) + '</td>' +
+    return '<tr data-index="' + index + '"' + (classes.length ? ' class="' + classes.join(' ') + '"' : '') + '>' +
+      '<td class="col-seq num">' + seqDisplay + '</td>' +
+      '<td class="col-account num">' + escapeHtml(route.accountNo) + '</td>' +
+      '<td class="col-name">' +
+        '<div class="cell-name-main">' + nameHtml + '</div>' +
+        '<div class="cell-mobile-meta num"><span>' + escapeHtml(route.accountNo) + '</span><span>·</span><span>' + shortDate + '</span></div>' +
+      '</td>' +
+      '<td class="col-date num">' + shortDate + '</td>' +
+      '<td class="col-mop">' +
+        '<div class="cell-mop-main">' + formatMOP(route.mop) + '</div>' +
+        '<div class="cell-mobile-last">Last: ' + lastMopText + '</div>' +
+      '</td>' +
       '<td class="col-lastmop">' + formatMOP(route.lastMonthMop) + '</td>' +
       '</tr>';
   }).join('');
 
-  // Row selection event
-  tbody.querySelectorAll('tr').forEach(tr => {
-    tr.addEventListener('click', (e) => {
-      const idx = parseInt(tr.dataset.index, 10);
-      selectRow(idx);
-    });
+  tbody.querySelectorAll('tr').forEach((tr) => {
+    tr.addEventListener('click', () => selectRow(parseInt(tr.dataset.index, 10)));
   });
 }
 
-// Robust Totals Calculation
 function renderTotals() {
   let gcash = 0;
   let cash = 0;
-
-  state.routes.forEach(r => {
-    const type = getMopType(r.mop);
-    if (type === 'GCASH') gcash++;
-    else if (type === 'CASH') cash++;
+  state.routes.forEach((r) => {
+    const t = getMopType(r.mop);
+    if (t === 'GCASH') gcash++;
+    else if (t === 'CASH') cash++;
   });
-
   $('#totalGcash').textContent = gcash;
   $('#totalCash').textContent = cash;
 }
 
 
 /* ============================================================
-   ROW SELECTION & DETAILS PANEL
+   ROW SELECTION & BOTTOM INSPECTOR
    ============================================================ */
 
 function selectRow(index) {
   if (state.selectedIndex === index) {
-    // Tapping again deselects
     deselectRow();
     return;
   }
-
   state.selectedIndex = index;
   const route = state.routes[index];
+  if (!route) return;
 
-  const acctEl = $('#infoAccountNo');
-  const nameEl = $('#infoMemberName');
-  if (acctEl) acctEl.textContent = route.accountNo || '—';
-  if (nameEl) nameEl.textContent = route.fullName || '(No Name)';
-
+  $('#infoAccountNo').textContent = route.accountNo || '—';
+  $('#infoMemberName').textContent = route.fullName || '(No Name)';
   $('#infoMembershipLevel').textContent = route.membershipLevel || '—';
   $('#infoRemarks').textContent = route.remarks || '—';
   $('#actionPanel').classList.add('visible');
 
-  // Disable move buttons at boundaries
   $('#btnMoveUp').disabled = (index === 0);
   $('#btnMoveDown').disabled = (index === state.routes.length - 1);
-
   renderTable();
 }
 
@@ -405,144 +537,211 @@ function deselectRow() {
 
 
 /* ============================================================
-   LAST UPDATED DATE & TIME
+   SYNC ENGINE (SUPABASE PRIMARY + LIVE HEARTBEAT + FALLBACK)
    ============================================================ */
 
-function updateLastUpdatedTime() {
-  const now = new Date();
-  const mm = String(now.getMonth() + 1).padStart(2, '0');
-  const dd = String(now.getDate()).padStart(2, '0');
-  const yy = String(now.getFullYear()).slice(-2);
-
-  let hours = now.getHours();
-  const ampm = hours >= 12 ? 'PM' : 'AM';
-  hours = hours % 12;
-  hours = hours ? hours : 12;
-  const mins = String(now.getMinutes()).padStart(2, '0');
-
-  const str = `Last updated: ${mm}/${dd}/${yy} ${hours}:${mins} ${ampm}`;
-  const el = $('#lastUpdated');
-  if (el) el.textContent = str;
-  localStorage.setItem('collectionRoute_lastUpdated', str);
-}
-
-function initLastUpdatedTime() {
-  const saved = localStorage.getItem('collectionRoute_lastUpdated');
-  const el = $('#lastUpdated');
-  if (el && saved) {
-    el.textContent = saved;
+async function loadMembersDirectory() {
+  try {
+    const list = await api.fetchSupabaseMembers();
+    if (list.length > 0) {
+      state.members = list;
+      CACHE.set('members_dir', { list, savedAt: Date.now() });
+    }
+    return true;
+  } catch (err) {
+    console.warn('Supabase members fetch failed:', err);
+    return false;
   }
 }
 
-
-/* ============================================================
-   SYNC DATA WITH GOOGLE SHEETS
-   ============================================================ */
-
-async function syncData() {
-  if (WEB_APP_URL === 'YOUR_WEB_APP_URL_HERE' || !WEB_APP_URL.startsWith('http')) {
-    openModal(
-      'Apps Script Web App URL Required',
-      '<div style="line-height:1.6;">' +
-        '<p style="margin-bottom:10px;">Please check your <code>WEB_APP_URL</code> configuration in <code>app.js</code>.</p>' +
-      '</div>',
-      '<button class="btn btn-primary" onclick="closeModal()">Got it</button>'
-    );
+async function syncRoute({ quiet = false, isHeartbeat = false, force = false } = {}) {
+  if (state.isSyncing) return;
+  if (isHeartbeat && (document.hidden || isModalOpen() || state.editingIndex !== null)) {
     return;
   }
 
-  showLoading('Fetching ' + state.dueDate + ' route & payment records...', 20, 'Syncing with Sheets');
-  try {
-    const result = await api.syncAll(state.dueDate, state.month, state.year);
+  state.isSyncing = true;
+  if (!quiet && !isHeartbeat) {
+    showLoading('Reading ' + state.dueDate + ' route from Supabase…', 30, 'Syncing Route');
+  }
+  setLiveStatus('busy', isHeartbeat ? $('#lastUpdated').textContent : 'Syncing…');
 
-    if (result.error) {
-      openModal(
-        'Sync Error',
-        '<p>' + escapeHtml(result.error) + '</p>',
-        '<button class="btn btn-secondary" onclick="closeModal()">Close</button>'
-      );
-      return;
+  try {
+    const knownHash = force ? '' : state.lastHash;
+    let res;
+    let source = 'supabase';
+
+    try {
+      res = await api.fetchSupabaseRoute(state.dueDate, state.month, state.year, knownHash);
+      // If route_list hasn't been backfilled to Supabase yet (0 rows), check GAS fallback once on initial load
+      if (!isHeartbeat && !res.unchanged && Array.isArray(res.routes) && res.routes.length === 0) {
+        try {
+          const fb = await api.fetchGasSyncFallback(state.dueDate, state.month, state.year);
+          if (fb.routes && fb.routes.length > 0) {
+            res = fb;
+            source = 'sheets-fallback';
+          }
+        } catch (_) { /* keep Supabase empty list */ }
+      }
+    } catch (sbErr) {
+      console.warn('Supabase read failed, falling back to Google Sheets:', sbErr);
+      res = await api.fetchGasSyncFallback(state.dueDate, state.month, state.year);
+      source = 'sheets-fallback';
     }
 
-    state.routes = result.routes || [];
-    deselectRow();
-    renderTable();
-    renderTotals();
-    updateLastUpdatedTime();
-    showToast('Synced ' + state.dueDate + ' successfully', 'success');
+    state.lastSource = source;
+
+    if (!res.unchanged) {
+      if (isModalOpen() || state.editingIndex !== null) {
+        state.pendingRefresh = true;
+      } else {
+        const prevSelectedAcct = state.selectedIndex !== null && state.routes[state.selectedIndex]
+          ? state.routes[state.selectedIndex].accountNo
+          : null;
+
+        state.routes = res.routes || [];
+        state.lastHash = res.hash || '';
+
+        if (prevSelectedAcct) {
+          const newIdx = state.routes.findIndex((r) => r.accountNo === prevSelectedAcct);
+          if (newIdx >= 0) {
+            state.selectedIndex = newIdx;
+            const r = state.routes[newIdx];
+            $('#infoAccountNo').textContent = r.accountNo || '—';
+            $('#infoMemberName').textContent = r.fullName || '(No Name)';
+            $('#infoMembershipLevel').textContent = r.membershipLevel || '—';
+            $('#infoRemarks').textContent = r.remarks || '—';
+          } else {
+            deselectRow();
+          }
+        }
+
+        renderTable();
+        renderTotals();
+
+        CACHE.set(routeCacheKey(state.dueDate, state.month, state.year), {
+          routes: state.routes,
+          hash: state.lastHash,
+          updated: new Date().toISOString()
+        });
+
+        if (isHeartbeat) {
+          showToast('Route updated live', 'success');
+        }
+      }
+    }
+
+    const stamp = formatTimestamp(new Date());
+    const prefix = source === 'supabase' ? 'Live' : 'Sheets';
+    setLiveStatus('ok', `${prefix} · ${stamp}`);
+    if (!quiet && !isHeartbeat) {
+      showToast('Synced ' + state.dueDate, 'success');
+    }
   } catch (err) {
-    openModal(
-      'Sync Failed',
-      '<p>Could not connect to Google Apps Script Web App.</p>' +
-      '<p style="color:var(--text-muted);font-size:0.8rem;margin-top:8px;">' + escapeHtml(err.message) + '</p>',
-      '<button class="btn btn-secondary" onclick="closeModal()">Close</button>'
-    );
+    setLiveStatus('offline', 'Offline · Tap Sync');
+    if (!quiet && !isHeartbeat) {
+      openModal(
+        'Sync Failed',
+        '<p>Unable to load route data from Supabase or Google Sheets.</p>' +
+        '<p style="color:var(--muted);font-size:0.8rem;margin-top:8px;">' + escapeHtml(err.message) + '</p>',
+        '<button class="btn btn-secondary" onclick="closeModal()">Close</button>'
+      );
+    }
   } finally {
-    hideLoading();
+    state.isSyncing = false;
+    if (!quiet && !isHeartbeat) hideLoading();
+  }
+}
+
+function startHeartbeat() {
+  stopHeartbeat();
+  state.heartbeatTimer = setInterval(() => {
+    if (!document.hidden && navigator.onLine) {
+      syncRoute({ quiet: true, isHeartbeat: true });
+    }
+  }, CONFIG.HEARTBEAT_MS);
+}
+
+function stopHeartbeat() {
+  if (state.heartbeatTimer) {
+    clearInterval(state.heartbeatTimer);
+    state.heartbeatTimer = null;
   }
 }
 
 
 /* ============================================================
-   ADD ROW WITH AUTOCOMPLETE & DUE DATE TARGET AWARENESS
+   LOCAL 0ms MEMBER AUTOCOMPLETE (SUPPLIED BY SUPABASE)
+   ============================================================ */
+
+function searchMembersLocal(query) {
+  const q = String(query || '').trim().toLowerCase();
+  if (q.length < 2) return [];
+  const matches = [];
+  for (let i = 0; i < state.members.length && matches.length < 15; i++) {
+    const m = state.members[i];
+    if (m.accountNo.toLowerCase().includes(q) || m.fullName.toLowerCase().includes(q)) {
+      matches.push(m);
+    }
+  }
+  return matches;
+}
+
+
+/* ============================================================
+   ADD ROW MODAL (0ms AUTOCOMPLETE + OPTIMISTIC UPDATE)
    ============================================================ */
 
 function showAddRowModal() {
-  // Compute next sequence for the active Due Date route
-  const nextSeq = (state.routes.length > 0)
-    ? Math.max(...state.routes.map(r => r.sequence || 0)) + 1
+  const nextSeq = state.routes.length > 0
+    ? Math.max(...state.routes.map((r) => r.sequence || 0)) + 1
     : 1;
 
   const bodyHTML =
-    '<div style="margin-bottom:12px;">' +
-      '<span class="route-target-pill">' + escapeHtml(state.dueDate) + ' ROUTE &bull; Next Sequence #' + nextSeq + '</span>' +
-    '</div>' +
+    '<div><span class="route-target-pill">' + escapeHtml(state.dueDate) + ' ROUTE · Sequence #' + nextSeq + '</span></div>' +
     '<div class="form-group">' +
-      '<label>Search Member (Account # or Name)</label>' +
+      '<label for="searchMemberInput">Search Member (Account # or Name)</label>' +
       '<div class="search-wrapper">' +
-        '<input type="text" id="searchMemberInput" placeholder="Type account number or name..." autocomplete="off">' +
+        '<input type="text" id="searchMemberInput" placeholder="Type account number or name…" autocomplete="off">' +
         '<div class="search-dropdown" id="searchDropdown"></div>' +
       '</div>' +
     '</div>' +
     '<div class="selected-member" id="selectedMember">' +
-      '<p><strong>Account #:</strong> <span id="selectedAccountNo"></span></p>' +
+      '<p><strong>Account #:</strong> <span id="selectedAccountNo" class="num"></span></p>' +
       '<p><strong>Fullname:</strong> <span id="selectedFullName"></span></p>' +
       '<p><strong>Level:</strong> <span id="selectedLevel"></span></p>' +
     '</div>' +
     '<div class="form-group">' +
-      '<label>Remarks (Optional)</label>' +
-      '<input type="text" id="addRemarks" placeholder="Enter collection notes...">' +
+      '<label for="addRemarks">Remarks (Optional)</label>' +
+      '<input type="text" id="addRemarks" placeholder="Enter collection notes…">' +
     '</div>';
 
   const footerHTML =
-    '<button class="btn btn-secondary" onclick="closeModal()">Cancel</button>' +
-    '<button class="btn btn-primary" id="btnConfirmAdd" disabled>Add to ' + escapeHtml(state.dueDate) + '</button>';
+    '<button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>' +
+    '<button type="button" class="btn btn-primary" id="btnConfirmAdd" disabled>Add to ' + escapeHtml(state.dueDate) + '</button>';
 
-  openModal('Add Member to ' + escapeHtml(state.dueDate) + ' Route', bodyHTML, footerHTML);
+  openModal('Add Member to Route', bodyHTML, footerHTML);
 
-  let debounceTimer = null;
-  let selectedAccount = null;
-
+  let selectedMemberObj = null;
   const input = $('#searchMemberInput');
   const dropdown = $('#searchDropdown');
   const confirmBtn = $('#btnConfirmAdd');
 
-  setTimeout(() => input.focus(), 120);
+  setTimeout(() => input.focus(), 100);
 
-  function pickMember(acc, name, level) {
-    selectedAccount = acc;
-    input.value = acc + ' — ' + name;
+  function pickMember(m) {
+    selectedMemberObj = m;
+    input.value = m.accountNo + ' — ' + m.fullName;
     dropdown.classList.remove('visible');
-    $('#selectedAccountNo').textContent = acc;
-    $('#selectedFullName').textContent = name;
-    $('#selectedLevel').textContent = level || 'Standard';
+    $('#selectedAccountNo').textContent = m.accountNo;
+    $('#selectedFullName').textContent = m.fullName;
+    $('#selectedLevel').textContent = m.membershipLevel || 'Standard';
     $('#selectedMember').classList.add('visible');
     confirmBtn.disabled = false;
   }
 
-  input.addEventListener('input', function() {
-    clearTimeout(debounceTimer);
-    selectedAccount = null;
+  input.addEventListener('input', () => {
+    selectedMemberObj = null;
     confirmBtn.disabled = true;
     $('#selectedMember').classList.remove('visible');
 
@@ -553,86 +752,79 @@ function showAddRowModal() {
       return;
     }
 
-    // Direct account number recognition (if user types digits directly)
     if (/^\d{6,12}$/.test(query)) {
-      selectedAccount = query;
+      selectedMemberObj = { accountNo: query, fullName: '', membershipLevel: '' };
       confirmBtn.disabled = false;
     }
 
-    dropdown.innerHTML = '<div class="dropdown-loading">Searching database...</div>';
-    dropdown.classList.add('visible');
+    const matches = searchMembersLocal(query);
+    if (matches.length > 0) {
+      dropdown.innerHTML = matches.map((m) =>
+        '<div class="dropdown-item" data-acct="' + escapeHtml(m.accountNo) + '">' +
+          '<div class="dropdown-item-details">' +
+            '<strong>' + escapeHtml(m.accountNo) + '</strong>' +
+            '<span>' + escapeHtml(m.fullName) + '</span>' +
+          '</div>' +
+          (m.membershipLevel ? '<span class="dropdown-item-meta">' + escapeHtml(m.membershipLevel) + '</span>' : '') +
+        '</div>'
+      ).join('');
+      dropdown.classList.add('visible');
 
-    debounceTimer = setTimeout(async () => {
-      try {
-        const result = await api.searchMembers(query);
-        if (result && result.results && result.results.length > 0) {
-          dropdown.innerHTML = result.results.map(m =>
-            '<div class="dropdown-item" data-account="' + escapeHtml(m.accountNo) +
-            '" data-name="' + escapeHtml(m.fullName) +
-            '" data-level="' + escapeHtml(m.membershipLevel || '') + '">' +
-              '<div class="dropdown-item-details">' +
-                '<strong>' + escapeHtml(m.accountNo) + '</strong>' +
-                '<span>' + escapeHtml(m.fullName) + '</span>' +
-              '</div>' +
-              (m.membershipLevel ? '<span class="dropdown-item-meta">' + escapeHtml(m.membershipLevel) + '</span>' : '') +
-            '</div>'
-          ).join('');
-
-          dropdown.querySelectorAll('.dropdown-item').forEach(item => {
-            item.addEventListener('click', function() {
-              pickMember(this.dataset.account, this.dataset.name, this.dataset.level);
-            });
-          });
-        } else {
-          dropdown.innerHTML = '<div class="dropdown-empty">No matching member found.</div>';
-        }
-      } catch (err) {
-        dropdown.innerHTML = '<div class="dropdown-empty">Search unavailable (check connection).</div>';
-      }
-    }, 280);
+      dropdown.querySelectorAll('.dropdown-item').forEach((el) => {
+        el.addEventListener('click', () => {
+          const found = matches.find((x) => x.accountNo === el.dataset.acct);
+          if (found) pickMember(found);
+        });
+      });
+    } else {
+      dropdown.innerHTML = '<div class="dropdown-empty">No matching member found</div>';
+      dropdown.classList.add('visible');
+    }
   });
 
-  confirmBtn.addEventListener('click', async function() {
-    const acct = selectedAccount || input.value.trim();
+  confirmBtn.addEventListener('click', async () => {
+    const acct = selectedMemberObj ? selectedMemberObj.accountNo : input.value.trim();
     if (!acct) return;
-
     const remarks = ($('#addRemarks') || {}).value || '';
+
     closeModal();
-    showLoading('Adding member to ' + state.dueDate + ' sheet...', 25, 'Adding to Route');
+
+    // Optimistic insert
+    const optimisticRow = {
+      sequence: nextSeq,
+      accountNo: acct,
+      fullName: selectedMemberObj?.fullName || '',
+      membershipLevel: selectedMemberObj?.membershipLevel || '',
+      receivedDate: '',
+      mop: '',
+      lastMonthMop: '',
+      remarks,
+      rowIndex: 0
+    };
+    state.routes.push(optimisticRow);
+    renderTable();
+    renderTotals();
+    setLiveStatus('busy', 'Saving new route…');
 
     try {
-      const result = await api.addRoute({
+      const res = await api.mutateGas('addRoute', {
         accountNo: acct,
         dueDate: state.dueDate,
-        remarks: remarks
+        remarks
       });
-
-      if (result.error) {
-        hideLoading();
-        openModal(
-          'Error',
-          '<p>' + escapeHtml(result.error) + '</p>',
-          '<button class="btn btn-secondary" onclick="closeModal()">Close</button>'
-        );
-        return;
-      }
-
-      await syncData();
-      showToast('Row added to ' + state.dueDate, 'success');
+      if (res?.error) throw new Error(res.error);
+      showToast('Added to ' + state.dueDate, 'success');
+      await syncRoute({ quiet: true, force: true });
     } catch (err) {
-      hideLoading();
-      openModal(
-        'Error',
-        '<p>Failed to add row: ' + escapeHtml(err.message) + '</p>',
-        '<button class="btn btn-secondary" onclick="closeModal()">Close</button>'
-      );
+      showToast('Save failed: ' + err.message, 'error');
+      await syncRoute({ quiet: true, force: true });
     }
   });
 }
 
 
 /* ============================================================
-   EDIT ROW WITH CLEAR MEMBER IDENTIFICATION
+   EDIT ROW MODAL (HIGHLIGHTS ROW ONLY WHILE EDITING)
    ============================================================ */
 
 function showEditRowModal() {
@@ -640,34 +832,32 @@ function showEditRowModal() {
   const route = state.routes[state.selectedIndex];
   if (!route) return;
 
-  // Set editing state to highlight the row in the table
   state.editingIndex = state.selectedIndex;
   renderTable();
 
   const bodyHTML =
     '<div class="edit-identity-card">' +
-      '<div class="edit-identity-seq">Editing Sequence #' + route.sequence + ' &bull; ' + escapeHtml(state.dueDate) + ' Route</div>' +
+      '<div class="edit-identity-seq">Editing Sequence #' + route.sequence + ' · ' + escapeHtml(state.dueDate) + ' Route</div>' +
       '<div class="edit-identity-name">' + escapeHtml(route.fullName || 'Member') + '</div>' +
-      '<div class="edit-identity-meta">Account #' + escapeHtml(route.accountNo) + ' &bull; Level: ' + escapeHtml(route.membershipLevel || 'Standard') + '</div>' +
+      '<div class="edit-identity-meta num">Account #' + escapeHtml(route.accountNo) + ' · ' + escapeHtml(route.membershipLevel || 'Standard') + '</div>' +
     '</div>' +
     '<div class="form-group">' +
-      '<label>Account Number</label>' +
+      '<label for="editMemberInput">Account Number</label>' +
       '<div class="search-wrapper">' +
         '<input type="text" id="editMemberInput" value="' + escapeHtml(route.accountNo) + '" autocomplete="off">' +
         '<div class="search-dropdown" id="editSearchDropdown"></div>' +
       '</div>' +
     '</div>' +
     '<div class="form-group">' +
-      '<label>Remarks</label>' +
-      '<input type="text" id="editRemarks" value="' + escapeHtml(route.remarks || '') + '" placeholder="Enter remarks...">' +
+      '<label for="editRemarks">Remarks</label>' +
+      '<input type="text" id="editRemarks" value="' + escapeHtml(route.remarks || '') + '" placeholder="Enter remarks…">' +
     '</div>';
 
   const footerHTML =
-    '<button class="btn btn-secondary" id="btnCancelEdit">Cancel</button>' +
-    '<button class="btn btn-primary" id="btnConfirmEdit">Save Changes</button>';
+    '<button type="button" class="btn btn-secondary" id="btnCancelEdit">Cancel</button>' +
+    '<button type="button" class="btn btn-primary" id="btnConfirmEdit">Save Changes</button>';
 
   openModal('Edit Member — #' + route.sequence, bodyHTML, footerHTML, () => {
-    // When modal closes, clear editing highlight
     state.editingIndex = null;
     renderTable();
   });
@@ -675,14 +865,13 @@ function showEditRowModal() {
   $('#btnCancelEdit').addEventListener('click', closeModal);
 
   let selectedAccount = route.accountNo;
-  let debounceTimer = null;
+  let pickedMember = null;
   const input = $('#editMemberInput');
   const dropdown = $('#editSearchDropdown');
 
-  input.addEventListener('input', function() {
-    clearTimeout(debounceTimer);
+  input.addEventListener('input', () => {
     selectedAccount = input.value.trim();
-
+    pickedMember = null;
     const query = input.value.trim();
     if (query.length < 2) {
       dropdown.classList.remove('visible');
@@ -690,81 +879,73 @@ function showEditRowModal() {
       return;
     }
 
-    dropdown.innerHTML = '<div class="dropdown-loading">Searching...</div>';
-    dropdown.classList.add('visible');
+    const matches = searchMembersLocal(query);
+    if (matches.length > 0) {
+      dropdown.innerHTML = matches.map((m) =>
+        '<div class="dropdown-item" data-acct="' + escapeHtml(m.accountNo) + '">' +
+          '<div class="dropdown-item-details">' +
+            '<strong>' + escapeHtml(m.accountNo) + '</strong>' +
+            '<span>' + escapeHtml(m.fullName) + '</span>' +
+          '</div>' +
+        '</div>'
+      ).join('');
+      dropdown.classList.add('visible');
 
-    debounceTimer = setTimeout(async () => {
-      try {
-        const result = await api.searchMembers(query);
-        if (result && result.results && result.results.length > 0) {
-          dropdown.innerHTML = result.results.map(m =>
-            '<div class="dropdown-item" data-account="' + escapeHtml(m.accountNo) +
-            '" data-name="' + escapeHtml(m.fullName) + '">' +
-              '<div class="dropdown-item-details">' +
-                '<strong>' + escapeHtml(m.accountNo) + '</strong>' +
-                '<span>' + escapeHtml(m.fullName) + '</span>' +
-              '</div>' +
-            '</div>'
-          ).join('');
-
-          dropdown.querySelectorAll('.dropdown-item').forEach(item => {
-            item.addEventListener('click', function() {
-              selectedAccount = this.dataset.account;
-              input.value = this.dataset.account;
-              dropdown.classList.remove('visible');
-            });
-          });
-        } else {
-          dropdown.innerHTML = '<div class="dropdown-empty">No results found.</div>';
-        }
-      } catch (e) {
-        dropdown.innerHTML = '<div class="dropdown-empty">Search unavailable.</div>';
-      }
-    }, 280);
+      dropdown.querySelectorAll('.dropdown-item').forEach((el) => {
+        el.addEventListener('click', () => {
+          pickedMember = matches.find((x) => x.accountNo === el.dataset.acct) || null;
+          selectedAccount = el.dataset.acct;
+          input.value = el.dataset.acct;
+          dropdown.classList.remove('visible');
+        });
+      });
+    } else {
+      dropdown.innerHTML = '<div class="dropdown-empty">No results found</div>';
+      dropdown.classList.add('visible');
+    }
   });
 
-  $('#btnConfirmEdit').addEventListener('click', async function() {
+  $('#btnConfirmEdit').addEventListener('click', async () => {
     const newAcct = selectedAccount || input.value.trim();
     const newRemarks = ($('#editRemarks') || {}).value || '';
+    const origAcct = route.accountNo;
+
+    // Optimistic update
+    route.accountNo = newAcct;
+    route.remarks = newRemarks;
+    if (pickedMember) {
+      route.fullName = pickedMember.fullName;
+      route.membershipLevel = pickedMember.membershipLevel;
+    }
+    $('#infoAccountNo').textContent = route.accountNo || '—';
+    $('#infoMemberName').textContent = route.fullName || '(No Name)';
+    $('#infoRemarks').textContent = route.remarks || '—';
 
     closeModal();
-    showLoading('Saving changes to sheet...', 25, 'Updating Route');
+    renderTable();
+    setLiveStatus('busy', 'Saving changes…');
 
     try {
-      const result = await api.updateRoute({
+      const res = await api.mutateGas('updateRoute', {
         rowIndex: route.rowIndex,
-        origAccountNo: route.accountNo,
+        origAccountNo: origAcct,
         accountNo: newAcct,
         dueDate: state.dueDate,
         remarks: newRemarks
       });
-
-      if (result.error) {
-        hideLoading();
-        openModal(
-          'Error',
-          '<p>' + escapeHtml(result.error) + '</p>',
-          '<button class="btn btn-secondary" onclick="closeModal()">Close</button>'
-        );
-        return;
-      }
-
-      await syncData();
+      if (res?.error) throw new Error(res.error);
       showToast('Route updated', 'success');
+      await syncRoute({ quiet: true, force: true });
     } catch (err) {
-      hideLoading();
-      openModal(
-        'Error',
-        '<p>Failed to update: ' + escapeHtml(err.message) + '</p>',
-        '<button class="btn btn-secondary" onclick="closeModal()">Close</button>'
-      );
+      showToast('Update failed: ' + err.message, 'error');
+      await syncRoute({ quiet: true, force: true });
     }
   });
 }
 
 
 /* ============================================================
-   DELETE ROW WITH CONFIRMATION MODAL
+   DELETE ROW & CLEAR ALL (OPTIMISTIC + CUSTOM CONFIRM MODAL)
    ============================================================ */
 
 function showDeleteConfirm() {
@@ -773,159 +954,125 @@ function showDeleteConfirm() {
   if (!route) return;
 
   const bodyHTML =
-    '<p style="margin-bottom:8px;">Are you sure you want to remove this member from the <strong>' + escapeHtml(state.dueDate) + '</strong> route?</p>' +
-    '<div style="background:var(--bg-tertiary);padding:10px 14px;border-radius:6px;font-size:0.86rem;">' +
-      '<div><strong>Sequence:</strong> #' + route.sequence + '</div>' +
-      '<div><strong>Account #:</strong> ' + escapeHtml(route.accountNo) + '</div>' +
-      '<div><strong>Name:</strong> ' + escapeHtml(route.fullName || '—') + '</div>' +
+    '<p style="margin-bottom:10px;color:var(--text-sec);">Remove this member from the <strong>' + escapeHtml(state.dueDate) + '</strong> route?</p>' +
+    '<div class="edit-identity-card" style="margin-bottom:0;">' +
+      '<div class="edit-identity-seq">Sequence #' + route.sequence + '</div>' +
+      '<div class="edit-identity-name">' + escapeHtml(route.fullName || '—') + '</div>' +
+      '<div class="edit-identity-meta num">Account #' + escapeHtml(route.accountNo) + '</div>' +
     '</div>';
 
   const footerHTML =
-    '<button class="btn btn-secondary" onclick="closeModal()">Cancel</button>' +
-    '<button class="btn btn-danger" id="btnConfirmDelete">Delete</button>';
+    '<button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>' +
+    '<button type="button" class="btn btn-danger" id="btnConfirmDelete">Delete</button>';
 
   openModal('Confirm Delete', bodyHTML, footerHTML);
 
-  $('#btnConfirmDelete').addEventListener('click', async function() {
+  $('#btnConfirmDelete').addEventListener('click', async () => {
+    const removedIdx = state.selectedIndex;
     closeModal();
-    showLoading('Removing member from ' + state.dueDate + '...', 25, 'Deleting Member');
+
+    // Optimistic delete
+    state.routes.splice(removedIdx, 1);
+    state.routes.forEach((r, i) => { r.sequence = i + 1; });
+    deselectRow();
+    renderTable();
+    renderTotals();
+    setLiveStatus('busy', 'Deleting row…');
 
     try {
-      const result = await api.deleteRoute({
+      const res = await api.mutateGas('deleteRoute', {
         rowIndex: route.rowIndex,
         accountNo: route.accountNo,
         dueDate: state.dueDate
       });
-
-      if (result.error) {
-        hideLoading();
-        openModal(
-          'Error',
-          '<p>' + escapeHtml(result.error) + '</p>',
-          '<button class="btn btn-secondary" onclick="closeModal()">Close</button>'
-        );
-        return;
-      }
-
-      deselectRow();
-      await syncData();
-      showToast('Row deleted from ' + state.dueDate, 'success');
+      if (res?.error) throw new Error(res.error);
+      showToast('Deleted from ' + state.dueDate, 'success');
+      await syncRoute({ quiet: true, force: true });
     } catch (err) {
-      hideLoading();
-      openModal(
-        'Error',
-        '<p>Failed to delete: ' + escapeHtml(err.message) + '</p>',
-        '<button class="btn btn-secondary" onclick="closeModal()">Close</button>'
-      );
+      showToast('Delete failed: ' + err.message, 'error');
+      await syncRoute({ quiet: true, force: true });
     }
   });
 }
-
-
-/* ============================================================
-   CLEAR ALL WITH CONFIRMATION MODAL
-   ============================================================ */
 
 function showClearAllConfirm() {
   if (state.routes.length === 0) {
     openModal(
       'Clear All',
-      '<p>There are no routes to clear for <strong>' + escapeHtml(state.dueDate) + '</strong>.</p>',
-      '<button class="btn btn-secondary" onclick="closeModal()">OK</button>'
+      '<p style="color:var(--text-sec);">There are no routes to clear for <strong>' + escapeHtml(state.dueDate) + '</strong>.</p>',
+      '<button type="button" class="btn btn-secondary" onclick="closeModal()">OK</button>'
     );
     return;
   }
 
   const bodyHTML =
-    '<p>Are you sure you want to remove <strong>ALL ' + state.routes.length +
-    ' routes</strong> for <strong>' + escapeHtml(state.dueDate) + '</strong>?</p>' +
-    '<p style="color:var(--btn-danger-bg);font-weight:600;font-size:0.82rem;margin-top:10px;">⚠ This will only clear the ' + escapeHtml(state.dueDate) + ' route list. Other due dates will remain safe.</p>';
+    '<p style="color:var(--text-sec);">Remove <strong>all ' + state.routes.length + ' routes</strong> for <strong>' + escapeHtml(state.dueDate) + '</strong>?</p>' +
+    '<p style="color:var(--red-bright);font-size:0.8rem;font-weight:600;margin-top:10px;">Only the ' + escapeHtml(state.dueDate) + ' route list will be cleared. Other due dates remain untouched.</p>';
 
   const footerHTML =
-    '<button class="btn btn-secondary" onclick="closeModal()">Cancel</button>' +
-    '<button class="btn btn-danger" id="btnConfirmClear">Clear All</button>';
+    '<button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>' +
+    '<button type="button" class="btn btn-danger" id="btnConfirmClear">Clear All</button>';
 
   openModal('Clear All ' + escapeHtml(state.dueDate) + ' Routes', bodyHTML, footerHTML);
 
-  $('#btnConfirmClear').addEventListener('click', async function() {
+  $('#btnConfirmClear').addEventListener('click', async () => {
     closeModal();
-    showLoading('Clearing ' + state.dueDate + ' routes...', 25, 'Clearing Routes');
+    state.routes = [];
+    deselectRow();
+    renderTable();
+    renderTotals();
+    setLiveStatus('busy', 'Clearing routes…');
 
     try {
-      const result = await api.clearRoutes({ dueDate: state.dueDate });
-
-      if (result.error) {
-        hideLoading();
-        openModal(
-          'Error',
-          '<p>' + escapeHtml(result.error) + '</p>',
-          '<button class="btn btn-secondary" onclick="closeModal()">Close</button>'
-        );
-        return;
-      }
-
-      deselectRow();
-      await syncData();
-      showToast('All ' + state.dueDate + ' routes cleared', 'success');
+      const res = await api.mutateGas('clearRoutes', { dueDate: state.dueDate });
+      if (res?.error) throw new Error(res.error);
+      showToast('Cleared ' + state.dueDate + ' routes', 'success');
+      await syncRoute({ quiet: true, force: true });
     } catch (err) {
-      hideLoading();
-      openModal(
-        'Error',
-        '<p>Failed to clear routes: ' + escapeHtml(err.message) + '</p>',
-        '<button class="btn btn-secondary" onclick="closeModal()">Close</button>'
-      );
+      showToast('Clear failed: ' + err.message, 'error');
+      await syncRoute({ quiet: true, force: true });
     }
   });
 }
 
 
 /* ============================================================
-   REORDER / MOVE UP / DOWN (ISOLATED TO ACTIVE DUE DATE)
+   OPTIMISTIC REORDER (0ms UI + BACKGROUND SAVE)
    ============================================================ */
 
 async function moveRow(direction) {
   if (state.selectedIndex === null) return;
+  const cur = state.selectedIndex;
+  const next = direction === 'up' ? cur - 1 : cur + 1;
+  if (next < 0 || next >= state.routes.length) return;
 
-  const curIndex = state.selectedIndex;
-  const newIndex = direction === 'up' ? curIndex - 1 : curIndex + 1;
-
-  if (newIndex < 0 || newIndex >= state.routes.length) return;
-
-  // Swap locally
-  const temp = state.routes[curIndex];
-  state.routes[curIndex] = state.routes[newIndex];
-  state.routes[newIndex] = temp;
-
-  // Update sequences
+  const tmp = state.routes[cur];
+  state.routes[cur] = state.routes[next];
+  state.routes[next] = tmp;
   state.routes.forEach((r, i) => { r.sequence = i + 1; });
 
-  // Update selection
-  state.selectedIndex = newIndex;
-
-  // Update button states
-  $('#btnMoveUp').disabled = (newIndex === 0);
-  $('#btnMoveDown').disabled = (newIndex === state.routes.length - 1);
-
+  state.selectedIndex = next;
+  $('#btnMoveUp').disabled = (next === 0);
+  $('#btnMoveDown').disabled = (next === state.routes.length - 1);
   renderTable();
 
-  // Save order to Google Sheets
+  setLiveStatus('busy', 'Saving order…');
   try {
-    await api.reorderRoutes({
+    await api.mutateGas('reorderRoutes', {
       dueDate: state.dueDate,
-      routes: state.routes.map(r => ({
-        accountNo: r.accountNo,
-        remarks: r.remarks || ''
-      }))
+      routes: state.routes.map((r) => ({ accountNo: r.accountNo, remarks: r.remarks || '' }))
     });
-    showToast('Order saved for ' + state.dueDate, 'success');
+    setLiveStatus('ok', `Live · ${formatTimestamp(new Date())}`);
+    showToast('Sequence saved', 'success');
   } catch (err) {
-    showToast('Failed to save order: ' + err.message, 'error');
+    setLiveStatus('offline', 'Order save failed');
+    showToast('Failed to save order', 'error');
   }
 }
 
 
 /* ============================================================
-   INITIALIZATION
+   FILTERS, EVENTS & INSTANT BOOT SEQUENCE
    ============================================================ */
 
 function initFilters() {
@@ -933,7 +1080,6 @@ function initFilters() {
   const yearSelect = $('#year');
   const now = new Date();
 
-  // Populate months
   monthSelect.innerHTML = '';
   MONTHS.forEach((m, i) => {
     const opt = document.createElement('option');
@@ -943,88 +1089,169 @@ function initFilters() {
     monthSelect.appendChild(opt);
   });
 
-  // Populate years (current year - 2 to current year + 2)
   yearSelect.innerHTML = '';
-  const currentYear = now.getFullYear();
-  for (let y = currentYear - 2; y <= currentYear + 2; y++) {
+  const cy = now.getFullYear();
+  for (let y = cy - 2; y <= cy + 2; y++) {
     const opt = document.createElement('option');
-    opt.value = y.toString();
-    opt.textContent = y.toString();
-    if (y === currentYear) opt.selected = true;
+    opt.value = String(y);
+    opt.textContent = String(y);
+    if (y === cy) opt.selected = true;
     yearSelect.appendChild(opt);
   }
 
-  state.dueDate = $('#dueDate').value;
   state.month = monthSelect.value;
   state.year = yearSelect.value;
 }
 
-function initEventListeners() {
-  // Dark mode
-  $('#darkModeToggle').addEventListener('click', toggleDarkMode);
+async function switchFilterView() {
+  deselectRow();
+  state.lastHash = '';
+  // Instant cache hydrate if this view was visited before
+  const cached = await CACHE.get(routeCacheKey(state.dueDate, state.month, state.year));
+  if (cached && Array.isArray(cached.routes)) {
+    state.routes = cached.routes;
+    state.lastHash = cached.hash || '';
+    renderTable();
+    renderTotals();
+    syncRoute({ quiet: true });
+  } else {
+    syncRoute({ quiet: false, force: true });
+  }
+}
 
-  // Top header actions
+function initEventListeners() {
+  $('#themeToggle').addEventListener('click', () => applyTheme(!state.isLight));
   $('#btnAddRow').addEventListener('click', showAddRowModal);
-  $('#btnSync').addEventListener('click', syncData);
+  $('#btnSync').addEventListener('click', () => syncRoute({ quiet: false, force: true }));
   $('#btnClearAll').addEventListener('click', showClearAllConfirm);
 
-  // Bottom action panel
   $('#btnEditRow').addEventListener('click', showEditRowModal);
   $('#btnDeleteRow').addEventListener('click', showDeleteConfirm);
   $('#btnMoveUp').addEventListener('click', () => moveRow('up'));
   $('#btnMoveDown').addEventListener('click', () => moveRow('down'));
   $('#btnClosePanel').addEventListener('click', deselectRow);
 
-  // Modal close handlers
   $('#modalClose').addEventListener('click', closeModal);
-  $('#modalOverlay').addEventListener('click', function(e) {
-    if (e.target === this) closeModal();
+  $('#modalOverlay').addEventListener('click', (e) => {
+    if (e.target === e.currentTarget) closeModal();
   });
 
-  // Keyboard accessibility
-  document.addEventListener('keydown', function(e) {
+  $('#bootRetry').addEventListener('click', () => bootApp());
+  $('#bootSkip').addEventListener('click', () => BOOT.hide());
+
+  // Segmented Due Date control
+  document.querySelectorAll('#dueSegment .due-opt').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const nextDue = btn.dataset.due;
+      if (nextDue === state.dueDate) return;
+      state.dueDate = nextDue;
+      document.querySelectorAll('#dueSegment .due-opt').forEach((b) => {
+        const on = b.dataset.due === nextDue;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      });
+      switchFilterView();
+    });
+  });
+
+  $('#month').addEventListener('change', (e) => {
+    state.month = e.target.value;
+    switchFilterView();
+  });
+
+  $('#year').addEventListener('change', (e) => {
+    state.year = e.target.value;
+    switchFilterView();
+  });
+
+  // Keyboard shortcuts
+  document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      if ($('#modalOverlay').classList.contains('visible')) {
-        closeModal();
-      } else if (state.selectedIndex !== null) {
-        deselectRow();
-      }
+      if (isModalOpen()) closeModal();
+      else if (state.selectedIndex !== null) deselectRow();
     }
   });
 
-  // Filters trigger sync
-  $('#dueDate').addEventListener('change', function() {
-    state.dueDate = this.value;
-    deselectRow();
-    syncData();
+  // Auto-pulse heartbeat when collector returns to tab or reconnects
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && navigator.onLine) {
+      syncRoute({ quiet: true, isHeartbeat: true });
+    }
   });
 
-  $('#month').addEventListener('change', function() {
-    state.month = this.value;
-    deselectRow();
-    syncData();
+  window.addEventListener('online', () => {
+    syncRoute({ quiet: true, isHeartbeat: true });
   });
 
-  $('#year').addEventListener('change', function() {
-    state.year = this.value;
-    deselectRow();
-    syncData();
+  window.addEventListener('offline', () => {
+    setLiveStatus('offline', 'Offline');
   });
 }
 
+async function bootApp() {
+  $('#bootErr').hidden = true;
+  $('#bootScreen').classList.remove('boot-has-err', 'out');
+
+  // 1. Instant IndexedDB cache check (< 300ms restore)
+  const [cachedMembers, cachedRoute] = await Promise.all([
+    CACHE.get('members_dir'),
+    CACHE.get(routeCacheKey(state.dueDate, state.month, state.year))
+  ]);
+
+  if (cachedMembers && Array.isArray(cachedMembers.list)) {
+    state.members = cachedMembers.list;
+  }
+
+  if (cachedRoute && Array.isArray(cachedRoute.routes) && cachedRoute.routes.length > 0) {
+    state.routes = cachedRoute.routes;
+    state.lastHash = cachedRoute.hash || '';
+    renderTable();
+    renderTotals();
+    BOOT.setStep('members', 'done');
+    BOOT.setStep('routes', 'done');
+    BOOT.setStep('payments', 'done');
+    BOOT.setProgress(100, 'Restoring workspace…');
+    setTimeout(() => BOOT.hide(), 280);
+
+    // Silent live refresh from Supabase
+    Promise.all([loadMembersDirectory(), syncRoute({ quiet: true })]);
+    startHeartbeat();
+    return;
+  }
+
+  // 2. Cold boot from Supabase (parallel members + collectionRoute)
+  BOOT.setStep('members', 'active');
+  BOOT.setStep('routes', 'active');
+  BOOT.setProgress(28, 'Loading members & routes from Supabase…');
+
+  try {
+    const [memOk] = await Promise.all([
+      loadMembersDirectory().then((ok) => {
+        BOOT.setStep('members', ok ? 'done' : 'error');
+        BOOT.setProgress(62, 'Joining payments…');
+        return ok;
+      }),
+      syncRoute({ quiet: true, force: true }).then(() => {
+        BOOT.setStep('routes', 'done');
+        BOOT.setStep('payments', 'done');
+      })
+    ]);
+
+    BOOT.setProgress(100, 'Workspace ready');
+    setTimeout(() => BOOT.hide(), 240);
+    startHeartbeat();
+  } catch (err) {
+    BOOT.showError('Failed to connect: ' + err.message);
+  }
+}
+
 function init() {
-  initDarkMode();
-  initLastUpdatedTime();
+  initTheme();
   initFilters();
   initEventListeners();
-
   renderTable();
   renderTotals();
-
-  // If URL is set, sync immediately
-  if (WEB_APP_URL !== 'YOUR_WEB_APP_URL_HERE' && WEB_APP_URL.startsWith('http')) {
-    syncData();
-  }
+  bootApp();
 }
 
 document.addEventListener('DOMContentLoaded', init);

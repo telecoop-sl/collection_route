@@ -2,115 +2,152 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>Collection Route</title>
+  <link rel="icon" type="image/svg+xml" href="assets/telecoop-mark.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
 
-  <!-- ===== TOP HEADER WITH BUTTONS ===== -->
-  <header class="app-header">
-    <div class="header-left">
-      <h1 class="app-title">Collection Route</h1>
-      <span class="last-updated" id="lastUpdated">Last updated: —</span>
+  <!-- ===== TELECOOP LIQUID GLASS BOOT SCREEN ===== -->
+  <div id="bootScreen" class="boot-screen" role="status" aria-live="polite">
+    <div class="boot-card">
+      <div class="boot-head">
+        <span class="tc-logo boot-logo">
+          <img src="assets/telecoop-wordmark.svg" alt="Telecoop San Leonardo" class="tc-logo-static">
+          <img src="assets/telecoop-wordmark-loading.svg" alt="" aria-hidden="true" class="tc-logo-anim">
+        </span>
+        <div class="boot-title-wrap">
+          <div class="boot-title">Collection Route</div>
+          <div id="bootSub" class="boot-sub">Connecting to Supabase…</div>
+        </div>
+        <span id="bootPct" class="boot-pct num">0%</span>
+      </div>
+      <div class="boot-bar" aria-hidden="true">
+        <div id="bootBar" class="boot-fill"></div>
+      </div>
+      <div id="bootSteps" class="boot-steps">
+        <div class="boot-step" data-step="members"><span class="boot-dot" aria-hidden="true"></span><span>Members</span></div>
+        <div class="boot-step" data-step="routes"><span class="boot-dot" aria-hidden="true"></span><span>Route List</span></div>
+        <div class="boot-step" data-step="payments"><span class="boot-dot" aria-hidden="true"></span><span>Payments</span></div>
+      </div>
+      <div id="bootErr" class="boot-err" hidden>
+        <p id="bootErrMsg" class="boot-err-msg"></p>
+        <div class="boot-err-acts">
+          <button id="bootRetry" type="button" class="btn btn-secondary btn-sm">Retry</button>
+          <button id="bootSkip" type="button" class="btn btn-primary btn-sm">Continue</button>
+        </div>
+      </div>
     </div>
+  </div>
+
+  <!-- ===== TOP HEADER (FLOATING LIQUID GLASS) ===== -->
+  <header class="app-header glass">
+    <div class="header-left">
+      <div class="tc-mark header-mark" aria-hidden="true">
+        <img src="assets/telecoop-mark.svg" alt="" class="tc-mark-static">
+        <img src="assets/telecoop-mark-animated.svg" alt="" class="tc-mark-anim">
+      </div>
+      <div class="title-stack">
+        <h1 class="app-title">Collection Route</h1>
+        <div class="live-status" id="liveStatus" role="status" aria-live="polite" title="Live sync status">
+          <span class="hb-dot" id="hbDot" aria-hidden="true"></span>
+          <span class="last-updated num" id="lastUpdated">Connecting…</span>
+        </div>
+      </div>
+    </div>
+
     <div class="header-right">
-      <button id="btnAddRow" class="btn btn-primary" title="Add Row">
-        <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+      <button id="btnAddRow" type="button" class="btn btn-primary" title="Add Row">
+        <svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
         <span class="btn-text">Add Row</span>
       </button>
-      <button id="btnSync" class="btn btn-secondary" title="Sync with Sheets">
-        <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+      <button id="btnSync" type="button" class="btn btn-secondary" title="Sync now">
+        <svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
         <span class="btn-text">Sync</span>
       </button>
-      <button id="btnClearAll" class="btn btn-danger" title="Clear All Routes">
-        <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+      <button id="btnClearAll" type="button" class="btn btn-danger-ghost" title="Clear All Routes">
+        <svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
         <span class="btn-text">Clear All</span>
       </button>
-      <button id="darkModeToggle" class="icon-btn" title="Toggle Dark Mode" aria-label="Toggle Dark Mode">
-        <svg class="icon icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
-        </svg>
-        <svg class="icon icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="display:none;">
-          <circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/>
-          <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/>
-          <line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/>
-          <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>
-        </svg>
+      <button id="themeToggle" type="button" class="icon-btn" title="Switch to Light Mode" aria-label="Toggle color theme">
+        <svg class="ic icon-sun" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><line x1="12" y1="2" x2="12" y2="4"/><line x1="12" y1="20" x2="12" y2="22"/><line x1="4.93" y1="4.93" x2="6.34" y2="6.34"/><line x1="17.66" y1="17.66" x2="19.07" y2="19.07"/><line x1="2" y1="12" x2="4" y2="12"/><line x1="20" y1="12" x2="22" y2="12"/><line x1="4.93" y1="19.07" x2="6.34" y2="17.66"/><line x1="17.66" y1="6.34" x2="19.07" y2="4.93"/></svg>
+        <svg class="ic icon-moon" aria-hidden="true" viewBox="0 0 24 24" hidden><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
       </button>
     </div>
   </header>
 
-  <!-- ===== CONTROLS (DUE DATE, MONTH, YEAR & TOTALS) ===== -->
-  <section class="controls">
-    <!-- Filter Bar: Due Date, Month, Year -->
+  <!-- ===== CONTROLS (DUE DATE, MONTH, YEAR & CENTERED TOTALS) ===== -->
+  <section class="controls glass">
     <div class="controls-filters">
-      <div class="filter-group">
-        <label for="dueDate">Due Date</label>
-        <select id="dueDate">
-          <option value="AKINSE">AKINSE (15th)</option>
-          <option value="ATRENTA">ATRENTA (30th)</option>
-        </select>
+      <div class="due-segment" id="dueSegment" role="group" aria-label="Due Date">
+        <button type="button" class="due-opt active" data-due="AKINSE" aria-pressed="true">AKINSE (15th)</button>
+        <button type="button" class="due-opt" data-due="ATRENTA" aria-pressed="false">ATRENTA (30th)</button>
       </div>
-      <div class="filter-group">
-        <label for="month">Month</label>
-        <select id="month"></select>
-      </div>
-      <div class="filter-group">
-        <label for="year">Year</label>
-        <select id="year"></select>
+      <div class="select-pair">
+        <div class="select-wrap">
+          <label class="sr-only" for="month">Month</label>
+          <select id="month" aria-label="Month"></select>
+        </div>
+        <div class="select-wrap">
+          <label class="sr-only" for="year">Year</label>
+          <select id="year" aria-label="Year"></select>
+        </div>
       </div>
     </div>
 
-    <!-- Below: Total Count of GCASH and CASH -->
     <div class="controls-totals">
-      <div class="total-badge gcash-badge" title="Total GCASH for current view">
-        <span class="total-label">TOTAL GCASH</span>
-        <span class="total-value" id="totalGcash">0</span>
+      <div class="total-badge gcash-badge" title="Total GCASH in current route">
+        <span class="total-label">GCASH</span>
+        <span class="total-value num" id="totalGcash">0</span>
       </div>
-      <div class="total-badge cash-badge" title="Total CASH for current view">
-        <span class="total-label">TOTAL CASH</span>
-        <span class="total-value" id="totalCash">0</span>
+      <div class="total-badge cash-badge" title="Total CASH in current route">
+        <span class="total-label">CASH</span>
+        <span class="total-value num" id="totalCash">0</span>
       </div>
     </div>
   </section>
 
-  <!-- ===== FIXED HEADER TABLE ===== -->
-  <section class="table-container">
-    <div class="table-scroll">
+  <!-- ===== STICKY HEADER TABLE ===== -->
+  <main class="table-container">
+    <div class="table-scroll glass" id="tableScroll">
       <table id="routeTable">
         <thead>
           <tr>
             <th class="col-seq">#</th>
             <th class="col-account">Account #</th>
-            <th class="col-name">Fullname</th>
+            <th class="col-name"><span class="th-full">Fullname</span><span class="th-mobile">Member</span></th>
             <th class="col-date">Received Date</th>
-            <th class="col-mop">MOP</th>
+            <th class="col-mop"><span class="th-full">MOP</span><span class="th-mobile">Payment</span></th>
             <th class="col-lastmop">Last Month</th>
           </tr>
         </thead>
-        <tbody id="routeTableBody">
-          <!-- Populated by JS -->
-        </tbody>
+        <tbody id="routeTableBody"></tbody>
       </table>
     </div>
-    <div class="empty-state" id="emptyState">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" width="48" height="48">
-        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/>
-      </svg>
-      <p>No routes found.</p>
-      <p class="empty-hint">Click <strong>"Add Row"</strong> at the top right to add a member.</p>
-    </div>
-  </section>
 
-  <!-- ===== SELECTED ROW ACTION PANEL ===== -->
-  <section class="action-panel" id="actionPanel">
+    <div class="empty-state glass" id="emptyState">
+      <svg class="empty-ic" aria-hidden="true" viewBox="0 0 24 24">
+        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+        <polyline points="14 2 14 8 20 8"/>
+        <line x1="16" y1="13" x2="8" y2="13"/>
+        <line x1="16" y1="17" x2="8" y2="17"/>
+      </svg>
+      <p class="empty-title">No routes in this due date</p>
+      <p class="empty-hint">Tap <strong>Add Row</strong> to build your collection sequence.</p>
+    </div>
+  </main>
+
+  <!-- ===== SELECTED ROW FROSTED BOTTOM INSPECTOR ===== -->
+  <section class="action-panel glass" id="actionPanel" aria-label="Selected member actions">
     <div class="action-panel-content">
       <div class="action-panel-info">
         <div class="info-item info-member">
           <span class="info-label">Selected Member</span>
           <div class="info-member-line">
-            <span class="info-account" id="infoAccountNo">—</span>
+            <span class="info-account num" id="infoAccountNo">—</span>
             <span class="info-name" id="infoMemberName">—</span>
           </div>
         </div>
@@ -123,54 +160,59 @@
           <span class="info-value" id="infoRemarks">—</span>
         </div>
       </div>
+
       <div class="action-panel-buttons">
-        <button id="btnEditRow" class="btn btn-sm btn-outline" title="Edit row">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+        <button id="btnEditRow" type="button" class="btn btn-sm btn-secondary" title="Edit row">
+          <svg class="ic ic-xs" aria-hidden="true" viewBox="0 0 24 24"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
           <span>Edit</span>
         </button>
-        <button id="btnDeleteRow" class="btn btn-sm btn-outline btn-outline-danger" title="Delete row">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+        <button id="btnDeleteRow" type="button" class="btn btn-sm btn-danger-ghost" title="Delete row">
+          <svg class="ic ic-xs" aria-hidden="true" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
           <span>Delete</span>
         </button>
-        <button id="btnMoveUp" class="btn btn-sm btn-outline" title="Move Up">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><polyline points="18 15 12 9 6 15"/></svg>
-          <span>Up</span>
+        <button id="btnMoveUp" type="button" class="btn btn-sm btn-secondary btn-icon-only" title="Move up" aria-label="Move row up">
+          <svg class="ic ic-xs" aria-hidden="true" viewBox="0 0 24 24"><polyline points="18 15 12 9 6 15"/></svg>
         </button>
-        <button id="btnMoveDown" class="btn btn-sm btn-outline" title="Move Down">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><polyline points="6 9 12 15 18 9"/></svg>
-          <span>Down</span>
+        <button id="btnMoveDown" type="button" class="btn btn-sm btn-secondary btn-icon-only" title="Move down" aria-label="Move row down">
+          <svg class="ic ic-xs" aria-hidden="true" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
         </button>
-        <button id="btnClosePanel" class="btn btn-sm btn-outline" title="Deselect">
-          <span>&times;</span>
+        <button id="btnClosePanel" type="button" class="btn btn-sm btn-secondary btn-icon-only" title="Deselect" aria-label="Deselect row">
+          <svg class="ic ic-xs" aria-hidden="true" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
       </div>
     </div>
   </section>
 
-  <!-- ===== CUSTOM POP-UP MODAL (NO BROWSER ALERTS) ===== -->
-  <div class="modal-overlay" id="modalOverlay">
-    <div class="modal" id="modal">
+  <!-- ===== CUSTOM LIQUID GLASS MODAL (NO BROWSER POPUPS) ===== -->
+  <div class="modal-overlay" id="modalOverlay" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal glass" id="modal">
       <div class="modal-header">
         <h3 id="modalTitle">Modal</h3>
-        <button class="modal-close" id="modalClose" aria-label="Close modal">&times;</button>
+        <button type="button" class="modal-close" id="modalClose" aria-label="Close modal">
+          <svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
       </div>
       <div class="modal-body" id="modalBody"></div>
       <div class="modal-footer" id="modalFooter"></div>
     </div>
   </div>
 
-  <!-- ===== LOADING MODAL (PROGRESS BAR POP-UP MODAL, NO SCREEN BLUR) ===== -->
-  <div class="loading-overlay" id="loadingOverlay">
-    <div class="loading-modal">
+  <!-- ===== ACTION PROGRESS MODAL (NO SCREEN BLUR) ===== -->
+  <div class="loading-overlay" id="loadingOverlay" role="status" aria-live="polite">
+    <div class="loading-modal glass">
       <div class="loading-modal-top">
-        <div class="loading-spinner-circle"></div>
-        <h4 class="loading-modal-title" id="loadingTitle">Syncing with Sheets</h4>
+        <span class="tc-mark loading-mini-mark" aria-hidden="true">
+          <img src="assets/telecoop-mark-animated.svg" alt="">
+        </span>
+        <div class="loading-head-txt">
+          <h4 class="loading-modal-title" id="loadingTitle">Syncing with Supabase</h4>
+          <p class="loading-modal-text" id="loadingText">Updating records…</p>
+        </div>
+        <span class="progress-percent num" id="progressPercent">0%</span>
       </div>
-      <p class="loading-modal-text" id="loadingText">Connecting to sheets...</p>
-      <div class="progress-bar-track">
+      <div class="progress-bar-track" aria-hidden="true">
         <div class="progress-bar-fill" id="progressBarFill"></div>
       </div>
-      <div class="progress-percent" id="progressPercent">0%</div>
     </div>
   </div>
 
